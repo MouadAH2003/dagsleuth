@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dagsleuth"
-version = "0.1.0"
+version = "0.1.1"
 description = "An AI on-call engineer for Apache Airflow. This release: find the failing part of a task log."
 readme = "README.md"
 requires-python = ">=3.11"

@@ -61,7 +61,7 @@ class Excerpt:
     tail: list[str] = field(default_factory=list)
     total_lines: int = 0
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
     def render(self) -> str:
@@ -82,20 +82,25 @@ class Excerpt:
         return "\n".join(parts)
 
 
-def _from_json_line(raw: str) -> tuple[str, str | None, list[str]]:
-    """Turn one Airflow 3 JSON log line into text, its level, and any traceback lines."""
+def _from_json_line(raw: str) -> tuple[str, str | None, list[str], dict[int, str]]:
+    """Turn one Airflow 3 JSON log line into text, its level, traceback lines and full exception messages.
+
+    The last item maps the position of each exception line inside the traceback lines to the
+    exception's whole message, because a message can span several lines.
+    """
     try:
         record = json.loads(raw)
     except ValueError:
-        return raw, None, []
+        return raw, None, [], {}
     if not isinstance(record, dict) or "event" not in record:
-        return raw, None, []
+        return raw, None, [], {}
     level = str(record.get("level", "")).upper() or None
     logger = record.get("logger")
     text = " ".join(
         str(p) for p in (record.get("timestamp"), level, f"{logger}:" if logger else None, record.get("event")) if p
     )
     tb: list[str] = []
+    messages: dict[int, str] = {}
     # Airflow 3 writes the traceback as "error_detail"; plain structlog uses "exception".
     details = record.get("error_detail") or record.get("exception")
     if isinstance(details, list):
@@ -106,29 +111,39 @@ def _from_json_line(raw: str) -> tuple[str, str | None, list[str]]:
             for frame in detail.get("frames") or []:
                 if isinstance(frame, dict):
                     tb.append(f'  File "{frame.get("filename")}", line {frame.get("lineno")}, in {frame.get("name")}')
-            exc_type = detail.get("exc_type") or "Exception"
-            exc_value = detail.get("exc_value")
-            tb.append(f"{exc_type}: {exc_value}" if exc_value else str(exc_type))
-    return text, level, tb
+                    if frame.get("line"):
+                        tb.append(f"    {frame['line']}")
+            exc_type = str(detail.get("exc_type") or "Exception")
+            exc_value = str(detail.get("exc_value") or "")
+            first, _, rest = exc_value.partition("\n")
+            tb.append(f"{exc_type}: {first}" if first else exc_type)
+            if exc_value:
+                messages[len(tb) - 1] = exc_value
+            tb.extend(f"    {line}" for line in rest.splitlines())
+    return text, level, tb, messages
 
 
-def _normalise(lines: list[str]) -> tuple[list[str], list[str | None]]:
-    """Expand JSON lines into text lines, keeping a level for each line where one is known."""
+def _normalise(lines: list[str]) -> tuple[list[str], list[str | None], dict[int, str]]:
+    """Expand JSON lines into text lines, with a level for each line where one is known
+    and the whole message of each exception line that came from a JSON record."""
     out: list[str] = []
     levels: list[str | None] = []
+    messages: dict[int, str] = {}
     for raw in lines:
         stripped = raw.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
-            text, level, tb = _from_json_line(stripped)
+            text, level, tb, tb_messages = _from_json_line(stripped)
             out.append(text)
             levels.append(level)
+            for offset, message in tb_messages.items():
+                messages[len(out) + offset] = message
             out.extend(tb)
             levels.extend([None] * len(tb))
             continue
         match = _AIRFLOW2_LINE.match(raw)
         out.append(raw.rstrip("\n"))
         levels.append(match.group("level") if match else None)
-    return out, levels
+    return out, levels, messages
 
 
 def _strip_prefix(line: str) -> str:
@@ -178,7 +193,7 @@ def extract(log_text: str, *, context: int = 5, tail: int = 200, max_traceback: 
     lines of the log are kept, and a long traceback keeps its first and last
     frames up to ``max_traceback`` lines.
     """
-    lines, levels = _normalise(log_text.splitlines())
+    lines, levels, full_messages = _normalise(log_text.splitlines())
     total = len(lines)
     tail_lines = lines[-tail:] if tail > 0 else []
 
@@ -195,14 +210,17 @@ def extract(log_text: str, *, context: int = 5, tail: int = 200, max_traceback: 
         start, end = blocks[-1]
         if len(blocks) > 1:
             start = blocks[0][0]
-        tb = [_strip_prefix(line) for line in lines[start : end + 1]]
+        stop = end + 1
+        while stop < total and end in full_messages and lines[stop].startswith("    "):
+            stop += 1
+        tb = [_strip_prefix(line) for line in lines[start:stop]]
         if len(tb) > max_traceback:
             half = max_traceback // 2
             tb = tb[:half] + [f"... {len(tb) - 2 * half} lines left out ..."] + tb[-half:]
         match = _match_exception(lines[end])
         if match:
             exc_type = match.group("type")
-            exc_message = (match.group("message") or "").strip() or None
+            exc_message = full_messages.get(end) or (match.group("message") or "").strip() or None
 
     anchor = first_error if first_error is not None else blocks[0][0]
     if first_error is not None and blocks:

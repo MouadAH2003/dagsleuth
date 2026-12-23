@@ -106,3 +106,14 @@ def test_structlog_exception_key_is_read_too():
     result = extract(line)
     assert result.exception_type == "ValueError"
     assert result.exception_message == "bad row"
+
+
+def test_real_airflow_3_4_log_with_a_multi_line_error():
+    """A log written by Airflow 3.4.1 itself, for a SQL typo in the demo pipeline."""
+    result = extract(read("airflow34_binder_error.log"))
+    assert result.exception_type == "BinderException"
+    assert 'Referenced column "quantiy" not found' in result.exception_message
+    assert "LINE 6:" in result.exception_message
+    assert any("/opt/airflow/dags/shop/warehouse.py" in line for line in result.traceback)
+    assert any("^^^^" in line for line in result.traceback)
+    assert result.error_line_number == 6
