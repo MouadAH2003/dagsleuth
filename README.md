@@ -77,4 +77,4 @@ ruff check .
 
 ## License
 
-Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). The license covers the code; it grants no right to use the DAGSleuth name (section 6).
+Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). The license covers the code; it grants no right to use the DAGSleuth name.
